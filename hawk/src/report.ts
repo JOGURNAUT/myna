@@ -5,7 +5,7 @@ import {
   MIN_LABELLED_CALLS,
   type SoftScores,
 } from './judge.js';
-import { cer } from './audio.js';
+import { cer, sameScript, wer, wordErrors } from './audio.js';
 import type { Check, GradedCall, Severity } from './grader.js';
 import type { Turn } from './runner.js';
 
@@ -37,6 +37,12 @@ export interface AudioSummary {
   asrP95Ms: number;
   /** Character error rate, only where said and heard use the same script (English, Hindi). */
   cerByLanguage: Record<string, { utterances: number; meanCer: number | null }>;
+  /**
+   * Word error rate per language over all comparable turns (total word errors / total reference
+   * words), after normalisation (see `werWords`). `scored` < `utterances` when some turns came
+   * back in another script; `wer` is null when none could be compared.
+   */
+  werByLanguage?: Record<string, { utterances: number; scored: number; wer: number | null }>;
   callerAudioSeconds: number;
   callerTtsChars: number;
   agentTtsChars: number;
@@ -201,15 +207,29 @@ function summariseAudio(graded: GradedCall[]): AudioSummary | undefined {
   if (caller.length === 0) return undefined;
   const asr = caller.map(({ t }) => t.asrMs ?? 0);
   const cerByLanguage: AudioSummary['cerByLanguage'] = {};
+  const werByLanguage: NonNullable<AudioSummary['werByLanguage']> = {};
   for (const [lang, items] of groupBy(caller, (c) => c.language)) {
-    // Hinglish is typed in Roman script but recognised in Devanagari, so characters can't be
-    // compared; the pass rate (did the call still succeed?) is the honest measure there.
-    const comparable = lang !== 'hinglish';
+    // Only turns where said and heard share a script can be compared: Saaras "translit" mode
+    // returns Hindi in Roman, "transcribe" in Devanagari. Mixed-script pairs would score ~100%.
+    const comparable = items.filter(({ t }) => sameScript(t.said ?? '', t.text));
     cerByLanguage[lang] = {
       utterances: items.length,
-      meanCer: comparable
-        ? items.reduce((n, { t }) => n + cer(t.said ?? '', t.text), 0) / items.length
-        : null,
+      meanCer:
+        comparable.length > 0
+          ? comparable.reduce((n, { t }) => n + cer(t.said ?? '', t.text), 0) / comparable.length
+          : null,
+    };
+    let errors = 0;
+    let words = 0;
+    for (const { t } of comparable) {
+      const e = wordErrors(t.said ?? '', t.text);
+      errors += e.errors;
+      words += e.words;
+    }
+    werByLanguage[lang] = {
+      utterances: items.length,
+      scored: comparable.length,
+      wer: words > 0 ? errors / words : null,
     };
   }
   const callerAudioSeconds = caller.reduce((n, { t }) => n + (t.audioSeconds ?? 0), 0);
@@ -225,8 +245,8 @@ function summariseAudio(graded: GradedCall[]): AudioSummary | undefined {
     (callerAudioSeconds / 3600) * STT_INR_PER_HOUR +
     (agentTtsChars / 10_000) * TTS_INR_PER_10K_CHARS;
   const samples = [...caller]
-    .filter(({ t }) => t.said !== undefined)
-    .sort((a, b) => cer(b.t.said ?? '', b.t.text) - cer(a.t.said ?? '', a.t.text))
+    .filter(({ t }) => t.said !== undefined && sameScript(t.said, t.text))
+    .sort((a, b) => wer(b.t.said ?? '', b.t.text) - wer(a.t.said ?? '', a.t.text))
     .slice(0, 6)
     .map(({ t, language }) => ({ language, said: t.said ?? '', heard: t.text }));
   return {
@@ -234,6 +254,7 @@ function summariseAudio(graded: GradedCall[]): AudioSummary | undefined {
     asrP50Ms: percentile(asr, 50),
     asrP95Ms: percentile(asr, 95),
     cerByLanguage,
+    werByLanguage,
     callerAudioSeconds: Math.round(callerAudioSeconds),
     callerTtsChars,
     agentTtsChars,
@@ -448,12 +469,18 @@ export function renderMarkdown(r: Report): string {
     lines.push(
       `Audio mode: **${a.utterances} spoken caller turns** through Bulbul → Saaras · recognition p50 ${a.asrP50Ms} ms / p95 ${a.asrP95Ms} ms · est. speech cost ₹${a.estSpeechCostPerCallInr.toFixed(2)} per call (${a.costNote})`,
       '',
-      '| Language | Spoken turns | Character error rate |',
-      '|---|---|---|',
-      ...Object.entries(a.cerByLanguage).map(
-        ([lang, v]) =>
-          `| ${lang} | ${v.utterances} | ${v.meanCer === null ? 'n/a (spoken Roman, recognised in Devanagari)' : `${(v.meanCer * 100).toFixed(1)}%`} |`,
-      ),
+      '| Language | Spoken turns | Scored | Word error rate | Character error rate |',
+      '|---|---|---|---|---|',
+      ...Object.entries(a.cerByLanguage).map(([lang, v]) => {
+        const w = a.werByLanguage?.[lang];
+        const rate = (x: number | null | undefined) =>
+          x === null || x === undefined
+            ? 'n/a (heard in another script)'
+            : `${(x * 100).toFixed(1)}%`;
+        return `| ${lang} | ${v.utterances} | ${w?.scored ?? '?'} | ${rate(w?.wer)} | ${rate(v.meanCer)} |`;
+      }),
+      '',
+      '_WER after normalising case, punctuation, nukta, "8:00 p.m." = "8 pm" and number words = digits. Synthetic voices on clean audio: real phone calls will score worse. For Hindi in Devanagari run with `--stt-mode transcribe`._',
       '',
       'What recognition changed most (said → heard):',
       '',

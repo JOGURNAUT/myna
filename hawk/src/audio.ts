@@ -174,6 +174,123 @@ export function cer(said: string, heard: string): number {
   return (prev[b.length] ?? 0) / a.length;
 }
 
+const NUMBER_WORDS: Record<string, string> = {
+  zero: '0',
+  shunya: '0',
+  शून्य: '0',
+  one: '1',
+  first: '1',
+  ek: '1',
+  एक: '1',
+  two: '2',
+  do: '2',
+  दो: '2',
+  three: '3',
+  teen: '3',
+  तीन: '3',
+  four: '4',
+  chaar: '4',
+  char: '4',
+  चार: '4',
+  five: '5',
+  paanch: '5',
+  पांच: '5',
+  पाँच: '5',
+  six: '6',
+  chhe: '6',
+  chhah: '6',
+  छह: '6',
+  seven: '7',
+  saat: '7',
+  सात: '7',
+  eight: '8',
+  aath: '8',
+  आठ: '8',
+  nine: '9',
+  nau: '9',
+  nav: '9',
+  नौ: '9',
+  ten: '10',
+  das: '10',
+  दस: '10',
+  eleven: '11',
+  gyarah: '11',
+  ग्यारह: '11',
+  twelve: '12',
+  baarah: '12',
+  barah: '12',
+  बारह: '12',
+  fifteen: '15',
+  pandrah: '15',
+  पंद्रह: '15',
+};
+
+/**
+ * Words for WER after the usual normalisation, so formatting is not counted as a recognition error:
+ * case, punctuation and danda dropped, nukta ignored (फ़ = फ), "8:00 p.m." = "8 pm", "1st" = "1",
+ * number words = digits ("aath" = "आठ" = "8"), and a run of digits is one token (a phone number read
+ * as "98222 00302" or "9 8 2 2 2…" is one number either way).
+ */
+export function werWords(text: string): string[] {
+  const s = text
+    .normalize('NFD')
+    .replace(/़/g, '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/(\d+):00\b/g, '$1')
+    .replace(/\b([ap])\.?m\b\.?/g, '$1m')
+    .replace(/(\d+)(st|nd|rd|th)\b/g, '$1')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ');
+  const words: string[] = [];
+  for (const raw of s.split(/\s+/).filter(Boolean)) {
+    const w = NUMBER_WORDS[raw] ?? raw;
+    const prev = words[words.length - 1];
+    if (
+      /^\d+$/.test(w) &&
+      prev !== undefined &&
+      /^\d+$/.test(prev) &&
+      (w.length === 1 || prev.length > 2)
+    ) {
+      words[words.length - 1] = prev + w;
+    } else {
+      words.push(w);
+    }
+  }
+  return words;
+}
+
+/** Word-level edit distance (substitutions + deletions + insertions) and the reference length. */
+export function wordErrors(said: string, heard: string): { errors: number; words: number } {
+  const a = werWords(said);
+  const b = werWords(heard);
+  const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let diag = prev[0] ?? 0;
+    prev[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const up = prev[j] ?? 0;
+      prev[j] = Math.min(up + 1, (prev[j - 1] ?? 0) + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diag = up;
+    }
+  }
+  return { errors: prev[b.length] ?? 0, words: a.length };
+}
+
+/** Word error rate of one utterance (0 = identical after normalisation). */
+export function wer(said: string, heard: string): number {
+  const { errors, words } = wordErrors(said, heard);
+  return words === 0 ? (werWords(heard).length === 0 ? 0 : 1) : errors / words;
+}
+
+/**
+ * Can said and heard be compared word for word? Not when one is Devanagari and the other Roman
+ * (Saaras "translit" mode romanises Hindi; "transcribe" keeps Devanagari).
+ */
+export function sameScript(a: string, b: string): boolean {
+  const deva = (s: string) => /[ऀ-ॿ]/.test(s);
+  return deva(a) === deva(b);
+}
+
 /**
  * Same person, spelled a little differently ("Kamla" / "Kamala")? Every word within 20% of its
  * counterpart. Tight on purpose: "Neha" / "Deha" is one letter in four (25%), a different name.
